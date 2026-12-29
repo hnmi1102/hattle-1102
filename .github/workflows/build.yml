@@ -1,0 +1,154 @@
+package ir.hattel.pocket
+
+import android.app.Activity
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
+import android.os.Build
+import android.os.Bundle
+import android.view.Gravity
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import com.hoho.android.usbserial.driver.FtdiSerialDriver
+import com.hoho.android.usbserial.driver.UsbSerialPort
+import com.hoho.android.usbserial.driver.UsbSerialProber
+
+class MainActivity : Activity() {
+    private lateinit var usbManager: UsbManager
+    private lateinit var status: TextView
+    private lateinit var details: TextView
+    private lateinit var scanButton: Button
+    private lateinit var connectButton: Button
+    private var selectedDevice: UsbDevice? = null
+    private var pendingPermissionDevice: UsbDevice? = null
+
+    companion object { private const val ACTION_USB_PERMISSION = "ir.hattel.pocket.USB_PERMISSION" }
+
+    private val permissionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != ACTION_USB_PERMISSION) return
+            val device: UsbDevice? = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                         else @Suppress("DEPRECATION") intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+            val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+            if (granted && device != null) {
+                status.text = "مجوز USB دریافت شد"
+                showDeviceDetails(device)
+            } else status.text = "مجوز USB داده نشد"
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
+        val filter = IntentFilter(ACTION_USB_PERMISSION)
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(permissionReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        else @Suppress("DEPRECATION") registerReceiver(permissionReceiver, filter)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 32, 24, 24)
+            setBackgroundColor(0xFFF4F7F5.toInt())
+        }
+        val title = TextView(this).apply { text = "Hattel Pocket"; textSize = 26f; setTextColor(0xFF102A24.toInt()); gravity = Gravity.CENTER }
+        val subtitle = TextView(this).apply { text = "پروژه اندروید برای پروگرامر هاتل"; textSize = 15f; gravity = Gravity.CENTER; setPadding(0, 8, 0, 24) }
+        status = TextView(this).apply { text = "وضعیت: آماده بررسی USB"; textSize = 16f; setPadding(0, 12, 0, 12) }
+        details = TextView(this).apply { text = "هنوز دستگاهی شناسایی نشده است."; textSize = 14f; setPadding(0, 8, 0, 16) }
+        scanButton = Button(this).apply { text = "جست‌وجوی پروگرامر"; setOnClickListener { scanDevices() } }
+        connectButton = Button(this).apply { text = "درخواست دسترسی USB"; isEnabled = false; setOnClickListener { requestUsbPermission() } }
+        val warning = TextView(this).apply {
+            text = "نسخه آزمایشی: این برنامه فعلاً فقط شناسایی USB و درخواست مجوز را انجام می‌دهد. تا زمان استخراج پروتکل اختصاصی هاتل، هیچ فرمان خواندن، پاک کردن یا نوشتن به تراشه ارسال نمی‌شود."
+            textSize = 13f; setTextColor(0xFF8A3B12.toInt()); setPadding(0, 24, 0, 0)
+        }
+        root.addView(title, matchWrap())
+        root.addView(subtitle, matchWrap())
+        root.addView(status, matchWrap())
+        root.addView(details, matchWrap())
+        root.addView(scanButton, matchWrap())
+        root.addView(connectButton, matchWrap())
+        val openButton = Button(this).apply { text = "آزمایش باز کردن پورت"; setOnClickListener { testPort() } }
+        root.addView(openButton, matchWrap())
+        root.addView(warning, matchWrap())
+        setContentView(ScrollView(this).apply { addView(root) })
+    }
+
+    private fun matchWrap() = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+
+    private fun scanDevices() {
+        val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
+        val ftdi = drivers.filter { it.javaClass.simpleName.contains("Ftdi", true) }
+        val all = drivers
+        if (all.isEmpty()) {
+            selectedDevice = null
+            connectButton.isEnabled = false
+            status.text = "هیچ مبدل USB-Serial سازگاری پیدا نشد"
+            details.text = "کابل OTG، اتصال USB و پشتیبانی گوشی از USB Host را بررسی کن."
+            return
+        }
+        val chosen = (ftdi.firstOrNull() ?: all.first()).device
+        selectedDevice = chosen
+        connectButton.isEnabled = true
+        status.text = if (ftdi.isNotEmpty()) "مبدل FTDI شناسایی شد" else "دستگاه سریال USB پیدا شد، اما FTDI تشخیص داده نشد"
+        showDeviceDetails(chosen)
+    }
+
+    private fun showDeviceDetails(device: UsbDevice) {
+        val driver = UsbSerialProber.getDefaultProber().probeDevice(device)
+        details.text = buildString {
+            append("نام دستگاه: ${device.deviceName}\n")
+            append("VID: 0x${device.vendorId.toString(16).uppercase()}\n")
+            append("PID: 0x${device.productId.toString(16).uppercase()}\n")
+            append("تعداد رابط‌ها: ${device.interfaceCount}\n")
+            append("درایور: ${driver?.javaClass?.simpleName ?: "ناشناخته"}\n")
+            append("تعداد پورت سریال: ${driver?.ports?.size ?: 0}\n")
+            append("مجوز USB: ${if (usbManager.hasPermission(device)) "دارد" else "نیازمند تأیید"}")
+        }
+        connectButton.isEnabled = !usbManager.hasPermission(device)
+    }
+
+    private fun requestUsbPermission() {
+        val device = selectedDevice ?: return
+        if (usbManager.hasPermission(device)) {
+            status.text = "دسترسی قبلاً صادر شده است"
+            showDeviceDetails(device)
+            return
+        }
+        val intent = Intent(ACTION_USB_PERMISSION).setPackage(packageName)
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
+        val permissionIntent = PendingIntent.getBroadcast(this, 0, intent, flags)
+        usbManager.requestPermission(device, permissionIntent)
+        status.text = "منتظر تأیید پنجره USB اندروید..."
+    }
+
+    // Opens the port and listens only: nothing is written to the programmer.
+    private fun testPort() {
+        val device = selectedDevice
+        if (device == null || !usbManager.hasPermission(device)) {
+            status.text = "اول دستگاه را جست‌وجو و دسترسی را تأیید کنید"
+            return
+        }
+        val port = UsbSerialProber.getDefaultProber().probeDevice(device)?.ports?.firstOrNull() ?: return
+        try {
+            port.open(usbManager.openDevice(device))
+            port.setParameters(115200, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
+            (port as? FtdiSerialDriver.FtdiSerialPort)?.latencyTimer = 1
+            val n = port.read(ByteArray(256), 1000)
+            status.text = "پورت باز شد. بایت دریافتی: $n"
+        } catch (e: Exception) {
+            status.text = "خطا: ${e.message}"
+        } finally {
+            try { port.close() } catch (_: Exception) { }
+        }
+    }
+
+    override fun onDestroy() {
+        try { unregisterReceiver(permissionReceiver) } catch (_: Exception) { }
+        super.onDestroy()
+    }
+}
